@@ -303,9 +303,98 @@ self.mainContentView.layer.anchorPoint = CGPointMake(anchorX, anchorY);
 
 实际上就是将触发交互的那个 `point` 作为动画视图的锚点，然后更新动画只需要通过触摸点更新 `center`、借助 `CGAffineTransform` 实现缩放就行了，交互移动缩放的效果算是比较完美了。
 
+**手势交互触发点的优化**
 
+手势交互动效一旦触发，就要让两个 UIScrollView 禁止滑动，所以这个触发点不能过于灵敏，不然用户切换图片的时候会一不小心触发。
 
+大致的处理如下（伪代码）：
+```
+BOOL can = ABS(currentPoint.x - startPoint.x) > triggerDistance && ABS(currentPoint.y - startPoint.y) < triggerDistance;
+```
 
+可以理解为：当用户拖动离垂直方向最小角度的绝对值小于 `45°` 的时候就会允许触发。这样也同时解决了超清大图展示的时候，在边缘拖动频繁触发手势交互动效的问题。
 
+如此处理过后，当用户快速滑动切换图片的时候，还是经常会触发手势交互动效，测试发现当拖动速度过快，`panGesture` 响应的 `point` 并非绝对的准确，所以笔者索性加入了一个速度判断（伪代码）：
+```
+CGPoint velocityPoint = [panGesture velocityInView:...];
+BOOL can = ABS(velocityPoint.x) < 500;
+```
 
+至此，触发点的问题基本解决。
 
+### 十三、分页间距的优化
+
+分页间距，作者做过好几次方案，都或多或少有些问题，后来思考了一下，做了一个比较完美的效果：
+```
+- (NSArray<UICollectionViewLayoutAttributes *> *)layoutAttributesForElementsInRect:(CGRect)rect {
+    NSArray<UICollectionViewLayoutAttributes *> *layoutAttsArray = [[NSArray alloc] initWithArray:[super layoutAttributesForElementsInRect:rect] copyItems:YES];
+    CGFloat halfWidth = self.collectionView.bounds.size.width / 2.0;
+    CGFloat centerX = self.collectionView.contentOffset.x + halfWidth;
+    [layoutAttsArray enumerateObjectsUsingBlock:^(UICollectionViewLayoutAttributes * _Nonnull obj, NSUInteger idx, BOOL * _Nonnull stop) {
+        obj.center = CGPointMake(obj.center.x + (obj.center.x - centerX) / halfWidth * self.distanceBetweenPages / 2, obj.center.y);
+    }];
+    return layoutAttsArray;
+}
+```
+
+一句话概括：离屏幕中心越远，Item 的中心点偏移越多。
+
+实际上对于 UICollectionView 的自定义 layout，只需要时刻记住一个准则就不会出现问题：
+
+**布局的更新一定是线性的，而不能跳跃。**
+
+### 十四、本地图片的解码和 IO 性能
+
+本地图片需要给组件一个 `UIImage` 或者其子类 ，这会带来性能瓶颈的地方有两点：一是对慢速 IO 设备磁盘的访问；二是当图片是 GIF 时，图片处理框架需要将每一帧图片读取出来，非常耗时。
+
+如果用户配置本地图片之前需要开辟子线程处理图片再传给图片浏览器，这将会严重影响使用者的体验。考虑到最少知识原则，2.0.6 版本过后笔者使用 `YBImageBrowseCellData` 的一个属性 `imageBlock` 来配置本地图片：
+```
+// Local image
+YBImageBrowseCellData *data = [YBImageBrowseCellData new];
+data.imageBlock = ^__kindof UIImage *{ return [YBImage imageNamed:...]; };
+```
+
+可以很容易想到，使用闭包配置，组件就能控制该代码的执行线程，解决了可能存在的性能问题。
+
+至于网络 GIF，笔者在下载完成的时候也做了异步处理，保证性能。
+
+### 十五、巧用局部缓存：解决代理数据源复用问题
+
+大致了解了本组件过后，应该知道笔者提供代理来配置数据源的方式，是为了降低内存峰值（因为数组会持有数据源，而代理配置组件不会持有数据源）。当然，若数据源不多的情况下，使用数组配置能拥有更好的用户体验（比如朋友圈九宫格）。
+
+使用代理配置时，由于组件不会持有数据源，所以会带来一个问题：数据源无法复用。
+
+我们要知道组件使用数据源并非只是在显示的时候（比如转场动效），而使用代理获取数据的特点就是“用完即扔”，组件无法保证只调用一次代理方法，就算组件是想获取同一个下标的数据源，每次调用代理都会创建新的实例，无法复用。除了开辟内存带来的性能损耗外，当代理方法出栈，当前数据源释放，组件处理数据源所做的缓存将会随之而去，从而带来各种各样奇怪的问题。
+
+笔者思考良久，最终决定采用局部缓存。原理很简单，就是用组件实例持有最近使用的若干个数据源。
+
+为了降低复杂程度，使用系统的 NSCache 来做内存缓存，它的淘汰算法是直接删除最早添加的，虽然不及 LRU 时髦，但也够用。至于缓存的数量，笔者暂时设定为 6，核心代码如下：
+```
+- (id<YBImageBrowserCellDataProtocol>)dataAtIndex:(NSUInteger)index {
+    if (!self->_dataCache) {
+        self->_dataCache = [NSCache new];
+        self->_dataCache.countLimit = 6;
+    }
+    if (self->_dataCache && [self->_dataCache objectForKey:@(index)]) {
+        return [self->_dataCache objectForKey:@(index)];
+    } else {
+        id<YBImageBrowserCellDataProtocol> data = [self.yb_dataSource yb_imageBrowserView:self dataForCellAtIndex:index];
+        [self->_dataCache setObject:data forKey:@(index)];
+        return data;
+    }
+}
+```
+
+只需要保证组件获取数据源的时候都调用这个方法，就能轻松复用数据源且不用担心性能和内存问题。
+
+### 十六、滑动预加载
+
+新版的组件默认使用了图片的异步解码，这样虽然能让交互效果更加流畅，但是会带来更多的等待时间。为了减少用户查看图片的等待时间，不得不设计一个预加载的功能。
+
+预加载的理论是比较简单的，就是滑动到第 n 张图片的时候，预先处理前面 m 张和后面 m 张图片，该组件的处理方式就是如此。
+
+值得注意的是，预加载一定要控制范围，过多的预加载任务会导致 CPU 压力过高，大量图片的异步解码会占用过多的内存，这些都会导致严重的问题。
+
+### 后语
+
+一个看起来简单的效果并非真的简单，当你觉得它简单的时候，思考一下是不是自己太菜，每一个问题深入过后都有很多衍生的东西，周全考虑性能、内存、可维护性、可拓展性是对代码架构能力的考量。
