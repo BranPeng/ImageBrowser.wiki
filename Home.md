@@ -13,4 +13,4 @@ Welcome to the ImageBrowser wiki!
 
 [PYPhotoBrowser](https://github.com/ko1o/PYPhotoBrowser)
 
-[YBImageBrowser](https://github.com/indulgeIn/YBImageBrowser)
+### [YBImageBrowser](https://github.com/indulgeIn/YBImageBrowser)
