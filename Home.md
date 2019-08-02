@@ -12,3 +12,5 @@ Welcome to the ImageBrowser wiki!
 [ZLPhotoBrowser](https://github.com/longitachi/ZLPhotoBrowser)
 
 [PYPhotoBrowser](https://github.com/ko1o/PYPhotoBrowser)
+
+[YBImageBrowser](https://github.com/indulgeIn/YBImageBrowser)
